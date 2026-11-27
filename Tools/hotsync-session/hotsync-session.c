@@ -2487,7 +2487,8 @@ static void raw_dlp(int sd, const char *args)
  * denen Cobalt seine Schema-Datenbanken (Kalender, Kontakte, Aufgaben,
  * Memos) erreichbar macht. pilot-link kennt sie nicht; die Rahmen werden
  * hier selbst gebaut und mit pi_write/pi_read über den DLP-Socket
- * geschickt. Nur lesende Befehle (Schritt 2 von Planning/cobalt-pim.md).
+ * geschickt. Lesende Befehle (Schritt 2 von Planning/cobalt-pim.md) und
+ * weiter unten die schreibenden (Schritt 6).
  *
  * Request:  u16 BE (0x7000|cmd), argc u8, 00, ein Argument id 0x20
  * Reply:    u16 BE (0xF000|cmd), argc u8, 00, err u16 BE, Argument
@@ -2568,8 +2569,10 @@ static void emit_cobalt_error(const char *stage, int cmd, int err)
 
 /* --- Bytes schreiben (Request) --- */
 
+#define COBALT_REQ_MAX	(72 * 1024)	/* ein Memo (bis 64 KiB) muss hineinpassen */
+
 struct cobalt_req {
-	uint8_t data[4096];
+	uint8_t data[COBALT_REQ_MAX];
 	size_t len;		/* Argumentbytes bisher (ohne Rahmen) */
 	int overflow;
 };
@@ -2764,9 +2767,11 @@ truncated:
 }
 
 /* Schickt einen Cobalt-Befehl mit dem Argument in r und liest die Antwort.
- * 0 bei Erfolg (Antwortargument in rp), 1 bei einem Fehler des Palm
- * (Ereignis ausgegeben, rp->err gesetzt), -1 bei Transportfehlern. */
-static int cobalt_exec(int sd, const char *stage, int cmd, struct cobalt_req *r, pi_buffer_t *buf, struct cobalt_reply *rp)
+ * 0, wenn eine Antwort da ist (rp->err ist der Fehler des Palm, 0 oder
+ * nicht; das Argument in rp), -1 bei Transportfehlern (Ereignis
+ * ausgegeben). Für Befehle, deren Antwort auch bei Fehler 35 (eine oder
+ * mehrere Zeilen scheiterten) Nutzdaten trägt. */
+static int cobalt_exec_raw(int sd, const char *stage, int cmd, struct cobalt_req *r, pi_buffer_t *buf, struct cobalt_reply *rp)
 {
 	uint8_t *start;
 	size_t head, total;
@@ -2809,7 +2814,15 @@ static int cobalt_exec(int sd, const char *stage, int cmd, struct cobalt_req *r,
 		emit_error(stage, "write failed (%d)", pi_error(sd));
 		return -1;
 	}
-	if (cobalt_read_reply(sd, stage, cmd, buf, rp) < 0)
+	return cobalt_read_reply(sd, stage, cmd, buf, rp);
+}
+
+/* Wie cobalt_exec_raw, meldet aber einen Fehler des Palm gleich als
+ * error-Ereignis: 0 bei Erfolg, 1 bei einem Fehler des Palm (rp->err
+ * gesetzt), -1 bei Transportfehlern. */
+static int cobalt_exec(int sd, const char *stage, int cmd, struct cobalt_req *r, pi_buffer_t *buf, struct cobalt_reply *rp)
+{
+	if (cobalt_exec_raw(sd, stage, cmd, r, buf, rp) < 0)
 		return -1;
 	if (rp->err != 0) {
 		emit_cobalt_error(stage, cmd, rp->err);
@@ -3522,6 +3535,435 @@ static void cobalt_read_rows(int sd, const char *args)
 	cobalt_read_rows_exec(sd, "cobaltreadrows", handle, "", &r);
 }
 
+/* ------------------------------------------------------------------------
+ * Zeilen schreiben (Schritt 6 von Planning/cobalt-pim.md): 0xAA einfügen,
+ * 0xAB ändern, 0xAC löschen (Grabstein, Attribut 0x80), 0xAD entfernen,
+ * 0x89 gelöschte Zeilen aufräumen. Eine Zeile je Befehl, die Daten inline
+ * im Argument (das Block-Streaming von 0xAA/0xAB ist nicht entschlüsselt).
+ * Spaltenwerte sind rohe Gerätebytes (little-endian; ein VarChar mit
+ * seinem NUL) als Hex auf der Befehlszeile: "ID=HEX[,ID=HEX...]".
+ *
+ * Belegt durch den Emulator-Lauf 2 (Abschnitt 9): der 80-Byte-Request
+ * 70 AA 01 00 20 4A | 01 | 00000001 numRows | 00008000 maxBlock |
+ * 00000000 firstBlockLen | 00000000 | 00000001 nNames | 0000000D
+ * "MemoDBSchema\0" | Zeile: 00000000 rowID | 00000000 tableNameIndex |
+ * 00000001 numCats | 00000001 numCols | 0000 rowAttr | 00000011 |
+ * 00000064 id | 00000006 size | "hello\0"; Antwort rowsProcessed 1,
+ * err 0, rowID 0x80C48001. Kein Füllbyte am Ende (74 Argumentbytes sind
+ * gerade; 0xAE mit ungerader Länge ging ebenfalls ohne).
+ * Nicht belegt (nur aus dem Disassembly, row-commands.md 12/13): das
+ * vierte u32 des Kopfs (unbenutzt, 0), 0xAB ohne Namensliste und
+ * Tabellenindex, die Spaltenfehlerliste hinter err 35, und dass die
+ * Antwort auf 0xAC/0xAD acht nicht initialisierte Bytes zu viel trägt
+ * (deshalb werden genau N Paare gelesen).
+ * ------------------------------------------------------------------------ */
+
+#define COBALT_WRITE_COLS_MAX	64	/* AddressBookDBSchema hat 59 Spalten */
+#define COBALT_WRITE_CATS_MAX	32
+#define COBALT_WRITE_IDS_MAX	512
+#define COBALT_WRITE_MAX_BLOCK	0x8000	/* maxBlock wie im Emulator-Lauf 2 */
+#define COBALT_WRITE_HEAD_U32	0	/* das vierte u32 des Kopfs: Zweck unbekannt */
+
+/* Das k-te Wort (ab 0) einer Befehlszeile oder NULL. */
+static const char *nth_token(const char *s, int k)
+{
+	for (;;) {
+		s += strspn(s, " \t");
+		if (*s == '\0')
+			return NULL;
+		if (k-- == 0)
+			return s;
+		s += strcspn(s, " \t");
+	}
+}
+
+/* Ein Wort als u32 (dezimal oder 0x-hex); 0 bei Unsinn. */
+static int token_u32(const char *tok, uint32_t *v)
+{
+	char *end;
+	unsigned long u;
+
+	if (tok == NULL || *tok == '\0' || *tok == '-')
+		return 0;
+	u = strtoul(tok, &end, 0);
+	if (end == tok || u > 0xFFFFFFFFul || (*end != '\0' && *end != ' ' && *end != '\t'))
+		return 0;
+	*v = (uint32_t)u;
+	return 1;
+}
+
+/* Eine Liste "ID[,ID...]" (dezimal oder 0x-hex) in out; "-" ist die leere
+ * Liste, wenn allow_empty. 0 bei Unsinn oder mehr als max Einträgen. */
+static int parse_u32_list(const char *s, int allow_empty, uint32_t *out, int max, int *n)
+{
+	*n = 0;
+	if (allow_empty && s[0] == '-' && (s[1] == '\0' || s[1] == ' ' || s[1] == '\t'))
+		return 1;
+	while (*s != '\0' && *s != ' ' && *s != '\t') {
+		char *end;
+		unsigned long v = strtoul(s, &end, 0);
+		if (end == s || v > 0xFFFFFFFFul || (*end != ',' && *end != '\0' && *end != ' ' && *end != '\t')
+		    || *n >= max)
+			return 0;
+		out[(*n)++] = (uint32_t)v;
+		s = (*end == ',') ? end + 1 : end;
+	}
+	return *n > 0;
+}
+
+/* Die Spalten eines Schreibbefehls: Id und rohe Bytes je Spalte. Statisch,
+ * weil die Bytes eines Memos bis 64 KiB lang sind. */
+struct cobalt_write_cols {
+	int n;
+	uint32_t id[COBALT_WRITE_COLS_MAX];
+	size_t off[COBALT_WRITE_COLS_MAX], len[COBALT_WRITE_COLS_MAX];
+	size_t used;
+	uint8_t bytes[COBALT_REQ_MAX];
+};
+
+static struct cobalt_write_cols cobalt_cols;
+
+/* "ID=HEX[,ID=HEX...]" oder "-" (keine Spalte). Gibt bei Unsinn 0 zurück
+ * und hat das error-Ereignis ausgegeben. */
+static int parse_write_cols(const char *stage, const char *s, struct cobalt_write_cols *cols)
+{
+	cols->n = 0;
+	cols->used = 0;
+	if (s[0] == '-' && (s[1] == '\0' || s[1] == ' ' || s[1] == '\t'))
+		return 1;
+	while (*s != '\0' && *s != ' ' && *s != '\t') {
+		char *end;
+		unsigned long id = strtoul(s, &end, 0);
+		size_t h, i;
+
+		if (end == s || id > 0xFFFFFFFFul || *end != '=') {
+			emit_error(stage, "bad column list (ID=HEX[,ID=HEX...], ids decimal or 0x hex)");
+			return 0;
+		}
+		if (cols->n >= COBALT_WRITE_COLS_MAX) {
+			emit_error(stage, "too many columns (up to %d)", COBALT_WRITE_COLS_MAX);
+			return 0;
+		}
+		s = end + 1;
+		h = strcspn(s, ", \t");
+		if (h % 2) {
+			emit_error(stage, "bad hex for column %lu (odd length)", id);
+			return 0;
+		}
+		if (cols->used + h / 2 > sizeof(cols->bytes)) {
+			emit_error(stage, "column bytes exceed %lu", (unsigned long)sizeof(cols->bytes));
+			return 0;
+		}
+		for (i = 0; i < h; i += 2) {
+			int hi = hex_nibble(s[i]), lo = hex_nibble(s[i + 1]);
+			if (hi < 0 || lo < 0) {
+				emit_error(stage, "bad hex for column %lu", id);
+				return 0;
+			}
+			cols->bytes[cols->used + i / 2] = (uint8_t)(hi << 4 | lo);
+		}
+		cols->id[cols->n] = (uint32_t)id;
+		cols->off[cols->n] = cols->used;
+		cols->len[cols->n] = h / 2;
+		cols->used += h / 2;
+		cols->n++;
+		s += h;
+		if (*s == ',')
+			s++;
+	}
+	return 1;
+}
+
+/* Kategorien und Spalten einer Zeile, wie 0xAA und 0xAB sie hinter dem
+ * Zeilenkopf erwarten: numCats x u32, dann je Spalte u32 id, u32 size,
+ * die Bytes (kein Flag, kein Füllbyte). */
+static void req_row_body(struct cobalt_req *r, const uint32_t *cats, int ncats, const struct cobalt_write_cols *cols)
+{
+	int i;
+
+	for (i = 0; i < ncats; i++)
+		req_u32(r, cats[i]);
+	for (i = 0; i < cols->n; i++) {
+		req_u32(r, cols->id[i]);
+		req_u32(r, (uint32_t)cols->len[i]);
+		req_bytes(r, cols->bytes + cols->off[i], cols->len[i]);
+	}
+}
+
+/* Der gemeinsame Kopf von 0xAA und 0xAB: u32 numRows 1, u32 maxBlock,
+ * u32 firstBlockLen 0 (die Zeile liegt inline, kein Block folgt), u32. */
+static void req_write_head(struct cobalt_req *r, int handle)
+{
+	req_u8(r, (unsigned)handle);
+	req_u32(r, 1);
+	req_u32(r, COBALT_WRITE_MAX_BLOCK);
+	req_u32(r, 0);
+	req_u32(r, COBALT_WRITE_HEAD_U32);
+}
+
+/* Ein Fehler des Palm für eine einzelne Zeile: error mit cmd, code, name
+ * und rowId; bei 35 (eine oder mehrere Spalten) dazu columnErrors. */
+static void emit_cobalt_row_error(const char *stage, int cmd, int err, uint32_t row_id,
+				  const uint32_t *col_errs, uint32_t ncols)
+{
+	uint32_t i;
+
+	emit_begin("error");
+	emit_str("stage", stage, 0);
+	printf(",\"message\":\"Cobalt command 0x%02X failed for row 0x%08lX: %s (%d)\"",
+	       cmd, (unsigned long)row_id, cobalt_error_name(err), err);
+	emit_int("cmd", cmd);
+	emit_int("code", err);
+	emit_str("name", cobalt_error_name(err), 0);
+	emit_int("rowId", (long)row_id);
+	if (ncols > 0) {
+		printf(",\"columnErrors\":[");
+		for (i = 0; i < ncols; i++)
+			printf("%s%lu", i ? "," : "", (unsigned long)col_errs[i]);
+		putchar(']');
+	}
+	emit_end();
+}
+
+/* Antwort auf 0xAA/0xAB mit einer Zeile: u32 rowsProcessed, u32 err,
+ * bei 0xAA und err 0 die u32 rowID des Geräts, bei err 35 u32 n und n x
+ * u32 Spaltenfehler. 0 wenn die Zeile gelang (*new_id gesetzt), sonst -1
+ * nach dem error-Ereignis. */
+static int cobalt_write_result(const char *stage, int cmd, uint32_t row_id, const struct cobalt_reply *rp, uint32_t *new_id)
+{
+	struct cobalt_cur c = { rp->arg, rp->arglen, 0 };
+	uint32_t processed = cur_u32(&c), err;
+	uint32_t col_errs[COBALT_WRITE_COLS_MAX], ncols = 0, i;
+
+	if (c.bad || processed < 1) {
+		emit_error(stage, "no row processed (reply of %lu bytes)", (unsigned long)rp->arglen);
+		return -1;
+	}
+	err = cur_u32(&c);
+	*new_id = (cmd == 0xAA && err == 0) ? cur_u32(&c) : row_id;
+	if (c.bad) {
+		emit_error(stage, "short reply (%lu bytes)", (unsigned long)rp->arglen);
+		return -1;
+	}
+	if (err == 0)
+		return 0;
+	if (err == 35) {
+		ncols = cur_u32(&c);
+		if (ncols > COBALT_WRITE_COLS_MAX)
+			ncols = COBALT_WRITE_COLS_MAX;
+		for (i = 0; i < ncols; i++)
+			col_errs[i] = cur_u32(&c);
+		if (c.bad)
+			ncols = 0;
+	}
+	emit_cobalt_row_error(stage, cmd, (int)err, row_id, col_errs, ncols);
+	return -1;
+}
+
+/* "cobaltinsert HANDLE TABLE CATS COLS": 0xAA mit rowID 0 (das Gerät
+ * vergibt die Id). CATS "-" oder "ID[,ID...]", COLS "-" oder
+ * "ID=HEX[,...]". Antwort: cobaltRowInserted mit der Id des Geräts. */
+static void cobalt_insert(int sd, const char *args)
+{
+	int handle, ncats;
+	char table[COBALT_NAME_MAX];
+	uint32_t cats[COBALT_WRITE_CATS_MAX], new_id = 0;
+	const char *cats_s = nth_token(args, 2), *cols_s = nth_token(args, 3);
+	struct cobalt_req r;
+	struct cobalt_reply rp;
+	pi_buffer_t *buf;
+	int rc;
+
+	if (sscanf(args, "%i %63s", &handle, table) < 2 || handle < 1 || handle > 255 || strlen(table) > 31
+	    || cols_s == NULL || nth_token(args, 4) != NULL) {
+		emit_error("cobaltinsert", "usage: cobaltinsert HANDLE TABLE CATS COLS (table under 32 bytes)");
+		return;
+	}
+	if (!parse_u32_list(cats_s, 1, cats, COBALT_WRITE_CATS_MAX, &ncats)) {
+		emit_error("cobaltinsert", "bad category list (- or ID[,ID...], up to %d)", COBALT_WRITE_CATS_MAX);
+		return;
+	}
+	if (!parse_write_cols("cobaltinsert", cols_s, &cobalt_cols))
+		return;
+	req_init(&r);
+	req_write_head(&r, handle);
+	req_u32(&r, 1);			/* nNames */
+	req_string(&r, table);
+	req_u32(&r, 0);			/* rowID: das Gerät vergibt sie */
+	req_u32(&r, 0);			/* tableNameIndex */
+	req_u32(&r, (uint32_t)ncats);
+	req_u32(&r, (uint32_t)cobalt_cols.n);
+	req_u16(&r, 0);			/* rowAttr */
+	req_row_body(&r, cats, ncats, &cobalt_cols);
+	buf = pi_buffer_new(COBALT_REPLY_MAX);
+	rc = cobalt_exec_raw(sd, "cobaltinsert", 0xAA, &r, buf, &rp);
+	if (rc == 0 && rp.err != 0 && rp.err != 35) {
+		emit_cobalt_error("cobaltinsert", 0xAA, rp.err);
+	} else if (rc == 0 && cobalt_write_result("cobaltinsert", 0xAA, 0, &rp, &new_id) == 0) {
+		emit_begin("cobaltRowInserted");
+		emit_int("handle", handle);
+		emit_str("table", table, 1);
+		emit_int("rowId", (long)new_id);
+		emit_end();
+	}
+	pi_buffer_free(buf);
+}
+
+/* "cobaltupdate HANDLE ROWID ATTR CATS COLS": 0xAB. Die Zeile muss es
+ * geben. ATTR geht ohne 0x80 (gelöscht) und 0x01 (archiviert) auf den
+ * Draht: die streicht das Gerät ohnehin. CATS ersetzt die Kategorien der
+ * Zeile; "-" schickt keine (numCats 0) und lässt sie laut Disassembly
+ * unverändert; eine Liste, deren erste Id 0 (Unfiled) ist, macht die
+ * Menge leer (Eigenheit des Geräts, row-commands.md 12; unbelegt). Nur
+ * die genannten Spalten werden geschrieben. Antwort: cobaltRowUpdated. */
+static void cobalt_update(int sd, const char *args)
+{
+	int handle, ncats;
+	uint32_t row_id, attr, cats[COBALT_WRITE_CATS_MAX], unused;
+	const char *cats_s = nth_token(args, 3), *cols_s = nth_token(args, 4);
+	struct cobalt_req r;
+	struct cobalt_reply rp;
+	pi_buffer_t *buf;
+	int rc;
+
+	if (sscanf(args, "%i", &handle) < 1 || handle < 1 || handle > 255
+	    || !token_u32(nth_token(args, 1), &row_id) || row_id == 0
+	    || !token_u32(nth_token(args, 2), &attr) || attr > 0xFFFF
+	    || cols_s == NULL || nth_token(args, 5) != NULL) {
+		emit_error("cobaltupdate", "usage: cobaltupdate HANDLE ROWID ATTR CATS COLS");
+		return;
+	}
+	if (!parse_u32_list(cats_s, 1, cats, COBALT_WRITE_CATS_MAX, &ncats)) {
+		emit_error("cobaltupdate", "bad category list (- or ID[,ID...], up to %d)", COBALT_WRITE_CATS_MAX);
+		return;
+	}
+	if (!parse_write_cols("cobaltupdate", cols_s, &cobalt_cols))
+		return;
+	attr &= ~0x81u;
+	req_init(&r);
+	req_write_head(&r, handle);
+	req_u32(&r, row_id);
+	req_u32(&r, (uint32_t)ncats);
+	req_u32(&r, (uint32_t)cobalt_cols.n);
+	req_u16(&r, attr);
+	req_row_body(&r, cats, ncats, &cobalt_cols);
+	buf = pi_buffer_new(COBALT_REPLY_MAX);
+	rc = cobalt_exec_raw(sd, "cobaltupdate", 0xAB, &r, buf, &rp);
+	if (rc == 0 && rp.err != 0 && rp.err != 35) {
+		emit_cobalt_error("cobaltupdate", 0xAB, rp.err);
+	} else if (rc == 0 && cobalt_write_result("cobaltupdate", 0xAB, row_id, &rp, &unused) == 0) {
+		emit_begin("cobaltRowUpdated");
+		emit_int("handle", handle);
+		emit_int("rowId", (long)row_id);
+		emit_int("attr", (long)attr);
+		emit_end();
+	}
+	pi_buffer_free(buf);
+}
+
+/* "cobaltdelete HANDLE ROWID[,ROWID...]" (0xAC, Grabstein mit Attribut
+ * 0x80 bis zum Aufräumen) und "cobaltremove HANDLE ROWID[,...]" (0xAD,
+ * physisch weg). Request: u8 handle, u32 N, u8 0, u16 0, N x (u32 rowID,
+ * u32 0). Antwort: N x (u32 rowID, u32 err), Kopf-Fehler 35, wenn eine
+ * Zeile scheiterte; es werden genau N Paare gelesen (das Gerät hängt
+ * wohl acht Bytes Müll an). Je Zeile cobaltRowDeleted/cobaltRowRemoved
+ * oder error mit rowId, dann ...Done mit den Zählwerten. */
+static void cobalt_delete_rows(int sd, int cmd, const char *args)
+{
+	const char *stage = cmd == 0xAC ? "cobaltdelete" : "cobaltremove";
+	const char *event = cmd == 0xAC ? "cobaltRowDeleted" : "cobaltRowRemoved";
+	const char *done = cmd == 0xAC ? "cobaltRowsDeletedDone" : "cobaltRowsRemovedDone";
+	int handle, n, i, ok = 0, failed = 0;
+	uint32_t ids[COBALT_WRITE_IDS_MAX];
+	const char *list = nth_token(args, 1);
+	struct cobalt_req r;
+	struct cobalt_reply rp;
+	pi_buffer_t *buf;
+	int rc;
+
+	if (sscanf(args, "%i", &handle) < 1 || handle < 1 || handle > 255 || list == NULL || nth_token(args, 2) != NULL
+	    || !parse_u32_list(list, 0, ids, COBALT_WRITE_IDS_MAX, &n)) {
+		emit_error(stage, "usage: %s HANDLE ROWID[,ROWID...] (up to %d ids, decimal or 0x hex)", stage,
+			   COBALT_WRITE_IDS_MAX);
+		return;
+	}
+	req_init(&r);
+	req_u8(&r, (unsigned)handle);
+	req_u32(&r, (uint32_t)n);
+	req_u8(&r, 0);
+	req_u16(&r, 0);
+	for (i = 0; i < n; i++) {
+		req_u32(&r, ids[i]);
+		req_u32(&r, 0);		/* status: gelesen, ignoriert */
+	}
+	buf = pi_buffer_new(COBALT_REPLY_MAX);
+	rc = cobalt_exec_raw(sd, stage, cmd, &r, buf, &rp);
+	if (rc == 0 && rp.err != 0 && rp.err != 35) {
+		emit_cobalt_error(stage, cmd, rp.err);
+	} else if (rc == 0) {
+		struct cobalt_cur c = { rp.arg, rp.arglen, 0 };
+
+		for (i = 0; i < n; i++) {
+			uint32_t id = cur_u32(&c), err = cur_u32(&c);
+
+			if (c.bad) {
+				emit_error(stage, "reply has %d of %d rows (%lu bytes)", i, n, (unsigned long)rp.arglen);
+				break;
+			}
+			if (err == 0) {
+				ok++;
+				emit_begin(event);
+				emit_int("handle", handle);
+				emit_int("rowId", (long)id);
+				emit_end();
+			} else {
+				failed++;
+				emit_cobalt_row_error(stage, cmd, (int)err, id, NULL, 0);
+			}
+		}
+		emit_begin(done);
+		emit_int("handle", handle);
+		emit_int("requested", n);
+		emit_int("ok", ok);
+		emit_int("failed", failed);
+		emit_end();
+	}
+	pi_buffer_free(buf);
+}
+
+/* "cobaltpurge HANDLE [TABLE]": 0x89 entfernt alle gelöschten und
+ * archivierten Zeilen der Tabelle (ohne TABLE: aller Tabellen) endgültig,
+ * das Aufräumen nach einem Sync. Request u8 handle, u32 len + Name mit
+ * NUL (len 0 = alle). Antwort ohne Argument; cobaltPurged. */
+static void cobalt_purge(int sd, const char *args)
+{
+	int handle;
+	char table[COBALT_NAME_MAX];
+	struct cobalt_req r;
+	struct cobalt_reply rp;
+	pi_buffer_t *buf;
+
+	if (!cobalt_handle_args("cobaltpurge", args, 0, &handle, table, sizeof(table)) || strlen(table) > 31
+	    || nth_token(args, 2) != NULL) {
+		emit_error("cobaltpurge", "usage: cobaltpurge HANDLE [TABLE] (table under 32 bytes)");
+		return;
+	}
+	req_init(&r);
+	req_u8(&r, (unsigned)handle);
+	if (table[0] != '\0')
+		req_string(&r, table);
+	else
+		req_u32(&r, 0);
+	buf = pi_buffer_new(COBALT_REPLY_MAX);
+	if (cobalt_exec(sd, "cobaltpurge", 0x89, &r, buf, &rp) == 0) {
+		emit_begin("cobaltPurged");
+		emit_int("handle", handle);
+		emit_str("table", table, 1);
+		emit_end();
+	}
+	pi_buffer_free(buf);
+}
+
 static int wait_for_command(int sd)
 {
 	struct pollfd in = { .fd = STDIN_FILENO, .events = POLLIN };
@@ -3546,8 +3988,9 @@ static int wait_for_command(int sd)
  * Sitzung trotzdem sauber beendet, damit der Palm nicht hängen bleibt. */
 static void run_commands(int sd)
 {
-	/* ein Datensatz (bis 64 KiB) als Base64 muss in eine Zeile passen */
-	static char line[100000];
+	/* ein Datensatz (bis 64 KiB) als Base64 oder eine Cobalt-Spalte als
+	 * Hex (bis 128 KiB Zeichen) muss in eine Zeile passen */
+	static char line[160000];
 
 	/* ungepuffert: was poll() als lesbar meldet, liegt nicht schon in
 	 * einem stdio-Puffer, auf den poll() nicht schaut */
@@ -3633,6 +4076,16 @@ static void run_commands(int sd)
 			cobalt_read_all(sd, line + 14);
 		} else if (strncmp(line, "cobaltreadrows ", 15) == 0) {
 			cobalt_read_rows(sd, line + 15);
+		} else if (strncmp(line, "cobaltinsert ", 13) == 0) {
+			cobalt_insert(sd, line + 13);
+		} else if (strncmp(line, "cobaltupdate ", 13) == 0) {
+			cobalt_update(sd, line + 13);
+		} else if (strncmp(line, "cobaltdelete ", 13) == 0) {
+			cobalt_delete_rows(sd, 0xAC, line + 13);
+		} else if (strncmp(line, "cobaltremove ", 13) == 0) {
+			cobalt_delete_rows(sd, 0xAD, line + 13);
+		} else if (strncmp(line, "cobaltpurge ", 12) == 0) {
+			cobalt_purge(sd, line + 12);
 		} else if (strcmp(line, "end") == 0) {
 			break;
 		} else if (line[0] != '\0') {
