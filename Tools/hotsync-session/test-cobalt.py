@@ -13,7 +13,10 @@ and column names, categories, sync ids of a fresh store). Two replies are
 synthetic and marked as such: an unknown-handle error and a long-form
 argument header, both never seen from the device but part of the framing.
 The NET handshake and the classic replies (ReadSysInfo, ReadUserInfo,
-OpenConduit, EndOfSync) come from test-relay.py.
+OpenConduit, EndOfSync) come from test-relay.py. The row writes (step 6)
+replay the emulator's run 2 of the design note (the one real 0xAA insert
+seen so far, byte for byte) and synthesized replies for 0xAB, 0xAC, 0xAD,
+0x89 and a close returning a token, built from the derived layouts.
 
 A reply given as a tuple is several messages sent one after the other for
 one request (0xAE answers with the row stream and then an empty F0 AE)."""
@@ -183,6 +186,56 @@ ADDRESS_SCHEMA_ARG = bytes.fromhex(
     "0000012c0000010010000000000b4d6964646c654e616d6500" "00000000")
 ADDRESS_SCHEMA_HEAD = "f07601000000" + "a000" + struct.pack(">H", len(ADDRESS_SCHEMA_ARG)).hex() + ADDRESS_SCHEMA_ARG.hex()
 REPLAY["707601002019010000001441646472657373426f6f6b4442536368656d6100"] = [ADDRESS_SCHEMA_HEAD]
+
+
+# --- Row writes (step 6) ---
+# 0xAA insert, the emulator's run 2 request byte for byte (80 bytes: handle 1,
+# numRows 1, maxBlock 0x8000, firstBlockLen 0, u32 0, one name "MemoDBSchema\0",
+# row: rowID 0, tableNameIndex 0, 1 category 0x11, 1 column 100 = "hello\0",
+# rowAttr 0) and its reply: rowsProcessed 1, err 0, rowID 0x80C48001. The
+# emulator's handle happened to be 1 as well, so the test sends it on handle 1.
+INSERT_REQ = ("70aa0100204a" "01" "00000001" "00008000" "00000000" "00000000" "00000001" "0000000d"
+              "4d656d6f4442536368656d6100" "00000000" "00000000" "00000001" "00000001" "0000"
+              "00000011" "00000064" "00000006" "68656c6c6f00")
+assert len(bytes.fromhex(INSERT_REQ)) == 80
+REPLAY[INSERT_REQ] = ["f0aa010000002" "00c" "00000001" "00000000" "80c48001"]
+# the same insert on handle 5 (opened below with mode 3), no category, answered
+# first with a per-row error 35 carrying two column errors (0 and 30), then
+# with err 0 and a second id (synthetic)
+REPLAY["70aa01002046" "05" "00000001" "00008000" "00000000" "00000000" "00000001" "0000000d"
+       "4d656d6f4442536368656d6100" "00000000" "00000000" "00000000" "00000001" "0000"
+       "00000064" "00000006" "68656c6c6f00"] = [
+    "f0aa010000002014" "00000001" "00000023" "00000002" "00000000" "0000001e",
+    "f0aa01000000200c" "00000001" "00000000" "80c48002"]
+# a 0xAA whose header already says 15 (read-only open), no argument (synthetic)
+REPLAY["70aa01002046" "04" "00000001" "00008000" "00000000" "00000000" "00000001" "0000000d"
+       "4d656d6f4442536368656d6100" "00000000" "00000000" "00000000" "00000001" "0000"
+       "00000064" "00000006" "68656c6c6f00"] = ["f0aa0000000f"]
+# 0xAB update of 0x80C48001 on handle 5: attr 0x93 given -> 0x12 on the wire,
+# category 0x10 replacing the list, column 100 = "world\0" (synthetic, layout
+# of row-commands.md 12: header without the name list and table index)
+REPLAY["70ab01002031" "05" "00000001" "00008000" "00000000" "00000000"
+       "80c48001" "00000001" "00000001" "0012" "00000010" "00000064" "00000006" "776f726c6400"] = [
+    "f0ab010000002008" "00000001" "00000000"]
+# an update of an unknown row 7 with no categories and no columns: err 5
+REPLAY["70ab0100201f" "05" "00000001" "00008000" "00000000" "00000000" "00000007" "00000000" "00000000" "0000"] = [
+    "f0ab010000002008" "00000001" "00000005"]
+# 0xAC delete of two ids: header err 35, the first ok, the second 5, then the
+# eight uninitialised bytes the device appends (declared 8 + 8N, written 8N)
+REPLAY["70ac01002018" "05" "00000002" "00" "0000" "80c48001" "00000000" "80c48002" "00000000"] = [
+    "f0ac0100" "0023" "2018" "80c48001" "00000000" "80c48002" "00000005" "deadbeefcafebabe"]
+# 0xAD remove of one id, exact-size reply
+REPLAY["70ad01002010" "05" "00000001" "00" "0000" "80c48001" "00000000"] = [
+    "f0ad010000002008" "80c48001" "00000000"]
+# 0x89 purge: one table, then all tables; reply without argument
+REPLAY["708901002012" "05" "0000000d" "4d656d6f4442536368656d6100"] = ["f08900000000"]
+REPLAY["708901002005" "05" "00000000"] = ["f08900000000"]
+# close handle 4 (mode 1) with flags 0 -> u32 0 (synthetic), reopen MemoDBS with
+# mode 3 -> handle 5, close 5 with 0x20 -> the 10-byte token in the emulator's
+# shape (u32 10 + 00010000 syncID clock), with MemoDBS's syncID from the T|X
+REPLAY["7082010020020400"] = ["f08201000000200400000000"]
+REPLAY["7081010020186d656d730000000000030000000000084d656d6f44425300"] = ["f08101000000200105"]
+REPLAY["7082010020020520"] = ["f08201000000200e" "0000000a" "00010000" "4e8d58bf" "0001"]
 
 
 def fake_cobalt_palm(port, unexpected, done):
@@ -425,6 +478,92 @@ def test_usage(s):
     print("ok: malformed command lines are refused before anything is sent")
 
 
+def test_write_memo(s):
+    """Row writes: the emulator's insert byte for byte, then synthesized
+    update, delete, remove, purge and a close that returns the token."""
+    # the emulator's 80-byte insert on handle 1 (AddressDBS is still open there)
+    evs = s.run("cobaltinsert 1 MemoDBSchema 0x11 100=68656c6c6f00", {"cobaltRowInserted", "error"})
+    assert evs == [{"event": "cobaltRowInserted", "handle": 1, "table": "MemoDBSchema", "rowId": 0x80C48001}], evs
+
+    # a header error (15 after a read-only open) is the usual error event
+    evs = s.run("cobaltinsert 4 MemoDBSchema - 100=68656c6c6f00", {"cobaltRowInserted", "error"})
+    assert evs == [{"event": "error", "stage": "cobaltinsert", "message": "Cobalt command 0xAA failed: read-only (15)",
+                    "cmd": 0xAA, "code": 15, "name": "read-only"}], evs
+
+    # reopen MemoDBS writable: close 4 with flags 0, open with mode 3 -> 5
+    evs = s.run("cobaltclose 4 0", {"cobaltClosed", "error"})
+    assert evs == [{"event": "cobaltClosed", "handle": 4, "name": "MemoDBS"}], evs
+    evs = s.run("cobaltopen MemoDBS mems 3", {"cobaltOpened", "error"})
+    assert evs == [{"event": "cobaltOpened", "handle": 5, "name": "MemoDBS", "creator": "mems", "mode": 3}], evs
+
+    # per-row error 35 with column errors, then the same insert succeeding
+    evs = s.run("cobaltinsert 5 MemoDBSchema - 100=68656c6c6f00", {"cobaltRowInserted", "error"})
+    assert evs == [{"event": "error", "stage": "cobaltinsert", "cmd": 0xAA, "code": 35, "name": "one or more failed",
+                    "message": "Cobalt command 0xAA failed for row 0x00000000: one or more failed (35)",
+                    "rowId": 0, "columnErrors": [0, 30]}], evs
+    evs = s.run("cobaltinsert 5 MemoDBSchema - 100=68656c6c6f00", {"cobaltRowInserted", "error"})
+    assert evs == [{"event": "cobaltRowInserted", "handle": 5, "table": "MemoDBSchema", "rowId": 0x80C48002}], evs
+
+    # update: attr 0x93 loses 0x80 and 0x01 on the wire, category list replaced
+    evs = s.run("cobaltupdate 5 0x80C48001 0x93 0x10 100=776f726c6400", {"cobaltRowUpdated", "error"})
+    assert evs == [{"event": "cobaltRowUpdated", "handle": 5, "rowId": 0x80C48001, "attr": 0x12}], evs
+    evs = s.run("cobaltupdate 5 7 0 - -", {"cobaltRowUpdated", "error"})
+    assert evs == [{"event": "error", "stage": "cobaltupdate", "cmd": 0xAB, "code": 5, "name": "not found",
+                    "message": "Cobalt command 0xAB failed for row 0x00000007: not found (5)", "rowId": 7}], evs
+
+    # delete two ids: one tombstoned, one unknown (header 35, per-row 5); the
+    # per-row error does not end the command, the done event does
+    evs = s.run("cobaltdelete 5 0x80C48001,0x80C48002", {"cobaltRowsDeletedDone"})
+    assert evs == [{"event": "cobaltRowDeleted", "handle": 5, "rowId": 0x80C48001},
+                   {"event": "error", "stage": "cobaltdelete", "cmd": 0xAC, "code": 5, "name": "not found",
+                    "message": "Cobalt command 0xAC failed for row 0x80C48002: not found (5)", "rowId": 0x80C48002},
+                   {"event": "cobaltRowsDeletedDone", "handle": 5, "requested": 2, "ok": 1, "failed": 1}], evs
+    evs = s.run("cobaltremove 5 2160361473", {"cobaltRowsRemovedDone", "error"})
+    assert evs == [{"event": "cobaltRowRemoved", "handle": 5, "rowId": 0x80C48001},
+                   {"event": "cobaltRowsRemovedDone", "handle": 5, "requested": 1, "ok": 1, "failed": 0}], evs
+
+    # purge one table, then all tables
+    evs = s.run("cobaltpurge 5 MemoDBSchema", {"cobaltPurged", "error"})
+    assert evs == [{"event": "cobaltPurged", "handle": 5, "table": "MemoDBSchema"}], evs
+    evs = s.run("cobaltpurge 5", {"cobaltPurged", "error"})
+    assert evs == [{"event": "cobaltPurged", "handle": 5, "table": ""}], evs
+
+    # close with 0x20 after a writable open: the 10-byte token as hex
+    evs = s.run("cobaltclose 5 0x20", {"cobaltClosed", "error"})
+    assert evs == [{"event": "cobaltClosed", "handle": 5, "name": "MemoDBS", "token": "000100004e8d58bf0001"}], evs
+    print("ok: insert (emulator bytes, 0x80C48001), error 35 with column errors, update, delete 1+1, remove, purge, token")
+
+
+def test_write_usage(s):
+    """Malformed write commands never reach the Palm."""
+    many = ",".join(f"{100 * (i + 1)}=00" for i in range(65))
+    long_name = "T" * 32
+    for line, stage, word in [
+            ("cobaltinsert 1 MemoDBSchema 0x11", "cobaltinsert", "usage"),
+            ("cobaltinsert 1 MemoDBSchema 0x11 100=68656c6c6f00 extra", "cobaltinsert", "usage"),
+            (f"cobaltinsert 1 {long_name} - 100=00", "cobaltinsert", "usage"),
+            ("cobaltinsert 1 MemoDBSchema 0x11 100=zz", "cobaltinsert", "bad hex"),
+            ("cobaltinsert 1 MemoDBSchema 0x11 100=abc", "cobaltinsert", "odd length"),
+            ("cobaltinsert 1 MemoDBSchema 0x11 100", "cobaltinsert", "bad column list"),
+            (f"cobaltinsert 1 MemoDBSchema - {many}", "cobaltinsert", "too many columns"),
+            ("cobaltinsert 1 MemoDBSchema x 100=00", "cobaltinsert", "bad category list"),
+            ("cobaltinsert 0 MemoDBSchema - 100=00", "cobaltinsert", "usage"),
+            ("cobaltupdate 5 0x80C48001 0 0x10", "cobaltupdate", "usage"),
+            ("cobaltupdate 5 0 0 - -", "cobaltupdate", "usage"),
+            ("cobaltupdate 5 0x100000000 0 - -", "cobaltupdate", "usage"),
+            ("cobaltupdate 5 7 0x10000 - -", "cobaltupdate", "usage"),
+            ("cobaltupdate 5 7 0 - 100=0", "cobaltupdate", "odd length"),
+            ("cobaltdelete 5", "cobaltdelete", "usage"),
+            ("cobaltdelete 5 1,x", "cobaltdelete", "usage"),
+            ("cobaltdelete 5 -", "cobaltdelete", "usage"),
+            ("cobaltremove 5 1 2", "cobaltremove", "usage"),
+            (f"cobaltpurge 5 {long_name}", "cobaltpurge", "usage"),
+            ("cobaltpurge 5 MemoDBSchema extra", "cobaltpurge", "usage")]:
+        evs = s.run(line, {"error"})
+        assert evs[0]["stage"] == stage and word in evs[0]["message"], (line, evs)
+    print("ok: malformed write commands are refused before anything is sent")
+
+
 def main():
     tool = sys.argv[1] if len(sys.argv) > 1 else ".build/release/hotsync-session"
     s = Session(tool)
@@ -434,6 +573,8 @@ def main():
     test_rows_address(s)
     test_rows_memo(s)
     test_usage(s)
+    test_write_memo(s)
+    test_write_usage(s)
     s.end()
     print("all Cobalt tests passed")
 
