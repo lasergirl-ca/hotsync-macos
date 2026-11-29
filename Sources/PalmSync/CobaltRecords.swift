@@ -145,13 +145,14 @@ public func cobaltDateTimeComponents(_ date: Date, zone: TimeZone?) -> (date: Pa
     return (PalmDate(year: c.year!, month: c.month!, day: c.day!), PalmTime(hour: c.hour!, minute: c.minute!))
 }
 
-/// A VarChar column: the text up to the NUL. **Assumption, confirm with a
-/// real row:** UTF-8 (Cobalt is Unicode), with Windows-1252 (Garnet's
-/// "Palm Latin") as the fallback when the bytes are not valid UTF-8.
+/// A VarChar column: the text up to the NUL, in Palm Latin (`PalmText`,
+/// the Windows-1252 superset Garnet uses). The T|X stores its text in the
+/// device's encoding, Palm Latin on an English device (TextMgr.h,
+/// confirmed with an umlaut memo on 2026-11-28); a Palm Latin string can
+/// happen to be valid UTF-8, so UTF-8 is not tried first.
 public func cobaltString(_ d: Data) -> String {
     var bytes = d
     if let nul = bytes.firstIndex(of: 0) { bytes = bytes[bytes.startIndex ..< nul] }
-    if let utf8 = String(data: bytes, encoding: .utf8) { return utf8 }
     return PalmText.string(bytes)
 }
 

@@ -48,12 +48,13 @@ private func row(id: UInt32 = 0x80C4_8001, categories: [UInt32] = [], _ columns:
     #expect(c.time == PalmTime(hour: 3, minute: 0))   // 09:00 UTC is 03:00 in Chicago (CST)
 }
 
-@Test func varCharIsUTF8WithAWindows1252Fallback() {
+@Test func varCharIsPalmLatin() {
     #expect(cobaltString(hex("68656c6c6f00")) == "hello")
     #expect(cobaltString(hex("68656c6c6f")) == "hello")   // no NUL
     #expect(cobaltString(hex("4361662900")) == "Caf)")
-    #expect(cobaltString(hex("436166c3a900")) == "Café")  // UTF-8
-    #expect(cobaltString(hex("436166e900")) == "Café")    // Windows-1252
+    #expect(cobaltString(hex("436166e900")) == "Café")    // Palm Latin, as the T|X stores it
+    #expect(cobaltString(hex("436166c3a900")) == "CafÃ©") // UTF-8 bytes are not guessed at
+    #expect(cobaltString(hex("556d6c6175743a20e420f620fc20df00")) == "Umlaut: ä ö ü ß")   // the memo left on the T|X
     #expect(cobaltString(Data()) == "")
 }
 
