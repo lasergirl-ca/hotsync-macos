@@ -18,7 +18,10 @@ import HotSyncCore
 /// columns reached through Cobalt-only DLP commands, not byte records. The
 /// rows become Garnet records at the edge too (`CobaltRecords`), so once
 /// read, a Cobalt Palm looks like a Garnet one to the engine; the byte
-/// functions below treat it as Garnet. Writing rows is not implemented yet.
+/// functions below treat it as Garnet. What goes onto the Palm becomes
+/// column values (`CobaltRecords.memoColumns` and the others in
+/// CobaltWriter.swift), and the `limit` functions cut the Mac's items to
+/// what a row holds, as they do for a classic Palm.
 public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     case garnet
     case classic
@@ -136,15 +139,27 @@ public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     /// What the Palm can hold of a Garnet record: the Mac's items pass
     /// through this before they are compared with the Palm's.
     public func limit(_ event: CalendarEvent) -> CalendarEvent {
-        self == .classic ? ClassicDatebook.limit(event) : event
+        switch self {
+        case .garnet: return event
+        case .classic: return ClassicDatebook.limit(event)
+        case .cobalt: return CobaltRecords.limit(event)
+        }
     }
 
     public func limit(_ contact: Contact) -> Contact {
-        self == .classic ? ClassicAddress.limit(contact) : contact
+        switch self {
+        case .garnet: return contact
+        case .classic: return ClassicAddress.limit(contact)
+        case .cobalt: return CobaltRecords.limit(contact)
+        }
     }
 
     public func limit(_ task: PalmTask) -> PalmTask {
-        self == .classic ? ClassicToDo.limit(task) : task
+        switch self {
+        case .garnet: return task
+        case .classic: return ClassicToDo.limit(task)
+        case .cobalt: return CobaltRecords.limit(task)
+        }
     }
 
     /// A memo cut to what this Palm's application holds; its text is
@@ -154,27 +169,36 @@ public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     }
 
     /// The limit as the Mac writers take it: nil for Garnet, where the
-    /// Palm holds every shared field.
+    /// Palm holds every shared field. A Cobalt row holds them too, but
+    /// its texts are 255 bytes at most and its alarm advance 127.
     public var eventLimit: (@Sendable (SyncedEvent) -> SyncedEvent)? {
-        guard self == .classic else { return nil }
-        return { var e = $0; e.location = nil; return e }
+        switch self {
+        case .garnet: return nil
+        case .classic: return { var e = $0; e.location = nil; return e }
+        case .cobalt:
+            return { item in
+                var record = CalendarEvent(date: item.date)
+                item.apply(to: &record)
+                return SyncedEvent(CobaltRecords.limit(record), category: item.category)
+            }
+        }
     }
 
     public var contactLimit: (@Sendable (SyncedContact) -> SyncedContact)? {
-        guard self == .classic else { return nil }
+        guard self != .garnet else { return nil }
         return { item in
             var record = Contact()
             item.apply(to: &record)
-            return SyncedContact(ClassicAddress.limit(record), category: item.category)
+            return SyncedContact(self.limit(record), category: item.category)
         }
     }
 
     public var taskLimit: (@Sendable (SyncedTask) -> SyncedTask)? {
-        guard self == .classic else { return nil }
+        guard self != .garnet else { return nil }
         return { item in
             var record = PalmTask(title: item.title ?? "")
             item.apply(to: &record)
-            return SyncedTask(ClassicToDo.limit(record), category: item.category)
+            return SyncedTask(self.limit(record), category: item.category)
         }
     }
 
@@ -190,11 +214,11 @@ public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     /// The Mac's items limited to what the Palm can hold, so that what
     /// comes back from the Palm compares equal.
     public func limited(_ items: [MacSyncItem<SyncedEvent>]) -> [MacSyncItem<SyncedEvent>] {
-        guard self == .classic else { return items }
+        guard self != .garnet else { return items }
         return items.map { item in
             var i = item
             guard let data = item.palmRecord, let record = try? CalendarEvent(data: data) else { return i }
-            let limited = ClassicDatebook.limit(record)
+            let limited = limit(record)
             i.item = SyncedEvent(limited, category: item.item.category)
             i.palmRecord = limited.encode()
             return i
@@ -202,11 +226,11 @@ public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     }
 
     public func limited(_ items: [MacSyncItem<SyncedContact>]) -> [MacSyncItem<SyncedContact>] {
-        guard self == .classic else { return items }
+        guard self != .garnet else { return items }
         return items.map { item in
             var i = item
             guard let data = item.palmRecord, let record = try? Contact(data: data) else { return i }
-            let limited = ClassicAddress.limit(record)
+            let limited = limit(record)
             i.item = SyncedContact(limited, category: item.item.category)
             i.palmRecord = limited.encode()
             return i
@@ -214,11 +238,11 @@ public enum PalmPIMFamily: String, Codable, Sendable, Equatable {
     }
 
     public func limited(_ items: [MacSyncItem<SyncedTask>]) -> [MacSyncItem<SyncedTask>] {
-        guard self == .classic else { return items }
+        guard self != .garnet else { return items }
         return items.map { item in
             var i = item
             guard let data = item.palmRecord, let record = try? PalmTask(data: data) else { return i }
-            let limited = ClassicToDo.limit(record)
+            let limited = limit(record)
             i.item = SyncedTask(limited, category: item.item.category)
             i.palmRecord = limited.encode()
             return i

@@ -9,12 +9,11 @@ import HotSyncCore
 // records the sync engine works on (CalendarEvent, Contact, PalmTask,
 // PalmMemo), the way ClassicRecords.swift does for Palm OS before 5.2.
 //
-// Three things about the bytes are not yet confirmed on a device with rows
-// (Planning/cobalt-pim.md, open questions 4 and 5) and sit behind one
-// function or constant each so that a real row can flip them:
+// The byte conventions sit behind one function or constant each:
 // `cobaltDate(_:)` (the 2-byte Date), `cobaltDateTimeInterpretation` with
-// `cobaltDateTime(_:)` (the 32-bit DateTimeSecs) and `cobaltString(_:)`
-// (the VarChar encoding).
+// `cobaltDateTime(_:)` (the 32-bit DateTimeSecs, POSIX UTC per the SDK) and
+// `cobaltString(_:)` (VarChar, Palm Latin as the T|X confirmed). The write
+// side (CobaltWriter.swift) mirrors each of them.
 
 // MARK: - Column types
 
@@ -509,22 +508,28 @@ public enum CobaltRecords {
     /// `cobaltDateTimeInterpretation` in the zone the Timezone column names
     /// (an IANA name such as "US/Central"); the Garnet record carries no
     /// time zone blob (device local time). An untimed event has no time
-    /// span. TimeAdvance -1 (0xFF) is no alarm. RepeatType 0 is no repeat,
-    /// 1-5 the Garnet types; RepeatEndDate 0x7FFFFFFF repeats forever.
+    /// span and is stored as 00:00 UTC of its day (the SDK's Date Book
+    /// converts untimed events with the UTC zone), so its day, repeat end
+    /// and exceptions are read in UTC whatever the Timezone column says.
+    /// TimeAdvance -1 (0xFF) is no alarm. RepeatType 0 is no repeat, 1-5
+    /// the Garnet types; RepeatEndDate 0x7FFFFFFF repeats forever. RepeatOn
+    /// is stored for the UTC day of the start and moved back to the local
+    /// day (`shiftedRepeatOn`).
     public static func calendarEvent(_ row: CobaltRow, schema: [CobaltColumn] = CobaltSchema.dateBook) -> CobaltConverted<CalendarEvent>? {
         var r = CobaltRowReader(row: row, schema: schema)
         let zoneName = r.string(DateBookColumn.timezone)
-        let zone = zoneName.flatMap { TimeZone(identifier: $0) }
-        if let zoneName, zone == nil, cobaltDateTimeInterpretation == .utc {
+        let untimed = r.bool(DateBookColumn.untimed) ?? false
+        var zone = zoneName.flatMap { TimeZone(identifier: $0) }
+        if let zoneName, zone == nil, !untimed, cobaltDateTimeInterpretation == .utc {
             r.warn("row \(row.rowId): time zone \"\(zoneName)\" is unknown, the Mac's is used")
         }
+        if untimed { zone = cobaltUTC }
         guard let startDate = r.dateTime(DateBookColumn.start) else {
             _ = r.finish()
             return nil   // an event without a start is not an event
         }
         let start = cobaltDateTimeComponents(startDate, zone: zone)
         let end = r.dateTime(DateBookColumn.end).map { cobaltDateTimeComponents($0, zone: zone) } ?? start
-        let untimed = r.bool(DateBookColumn.untimed) ?? false
 
         var event = CalendarEvent(date: start.date, time: untimed ? nil : .init(start: start.time, end: end.time),
                                   title: r.string(DateBookColumn.description), note: r.string(DateBookColumn.note),
@@ -549,8 +554,10 @@ public enum CobaltRecords {
         let weekStart = r.uint8(DateBookColumn.repeatStartOfWeek)
         if typeByte != 0 {
             if let type = CalendarEvent.RepeatType(rawValue: typeByte) {
+                var localOn = on ?? 0
+                if !untimed { localOn = shiftedRepeatOn(localOn, type: type, from: PalmDate(startDate), to: start.date) }
                 event.repeatRule = .init(type: type, endDate: repeatEnd.map { cobaltDateTimeComponents($0, zone: zone).date },
-                                         frequency: max(1, frequency ?? 1), on: on ?? 0, weekStart: weekStart ?? 0)
+                                         frequency: max(1, frequency ?? 1), on: localOn, weekStart: weekStart ?? 0)
             } else {
                 r.warn("row \(row.rowId): repeat type \(typeByte) is unknown, repeat dropped")
             }
